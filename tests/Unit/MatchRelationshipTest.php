@@ -3,12 +3,37 @@
 namespace Neo4j\Neo4jLaravel\Tests\Unit;
 
 use Neo4j\Neo4jLaravel\Neo4jModel;
+use Neo4j\Neo4jLaravel\Neo4jQueryBuilder;
+use Neo4j\Neo4jLaravel\Neo4jServiceProvider;
 use Neo4j\Neo4jLaravel\Relations\MatchRelationship;
-use Neo4j\Neo4jLaravel\Tests\TestCase;
+use Orchestra\Testbench\TestCase;
 use RuntimeException;
 
 final class MatchRelationshipTest extends TestCase
 {
+    protected function getPackageProviders($app): array
+    {
+        return [Neo4jServiceProvider::class];
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        $app['config']->set('database.default', 'neo4j');
+        $app['config']->set('database.connections.neo4j', [
+            'driver' => 'neo4j',
+            'url' => 'bolt://127.0.0.1:7687',
+            'username' => 'neo4j',
+            'password' => 'x',
+            'database' => 'neo4j',
+        ]);
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Neo4jQueryBuilder::resetExistenceAliasSequence();
+    }
+
     public function testCompilesLazyMatchRelationshipFromRelatedSide(): void
     {
         $person = new ErPerson(['id' => 'person-1']);
@@ -80,7 +105,7 @@ final class MatchRelationshipTest extends TestCase
 
         self::assertSame(
             'MATCH (n:ErPerson) WHERE EXISTS { '
-                .'MATCH (n)-[exists_rel:ACTED_IN]->(exists_related:ErMovie) '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
                .'} RETURN n',
             $sql
         );
@@ -94,8 +119,8 @@ final class MatchRelationshipTest extends TestCase
 
         self::assertSame(
             'MATCH (n:ErPerson) WHERE EXISTS { '
-                .'MATCH (n)-[exists_rel:ACTED_IN]->(exists_related:ErMovie) '
-               .'WHERE (exists_related.title = $p0) '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+               .'WHERE (exists_related_1.title = $p0) '
                .'} RETURN n',
             $builder->toSql()
         );
@@ -108,7 +133,7 @@ final class MatchRelationshipTest extends TestCase
 
         self::assertSame(
             'MATCH (n:ErMovie) WHERE EXISTS { '
-                .'MATCH (n)<-[exists_rel:ACTED_IN]-(exists_related:ErPerson) '
+                .'MATCH (n)<-[exists_rel_1:ACTED_IN]-(exists_related_1:ErPerson) '
                .'} RETURN n',
             $sql
         );
@@ -120,8 +145,42 @@ final class MatchRelationshipTest extends TestCase
 
         self::assertSame(
             'MATCH (n:ErPerson) WHERE NOT EXISTS { '
-                .'MATCH (n)-[exists_rel:ACTED_IN]->(exists_related:ErMovie) '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
                .'} RETURN n',
+            $sql
+        );
+    }
+
+    public function testNestedWhereHasCorrelatesFromParentRelatedNode(): void
+    {
+        $builder = ErPerson::query()->whereHas('movies', function ($query): void {
+            $query->whereHas('studio', function ($inner): void {
+                $inner->where('name', 'Warner');
+            });
+        });
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+                .'WHERE EXISTS { '
+                .'MATCH (exists_related_1)-[exists_rel_2:MADE_BY]->(exists_related_2:ErStudio) '
+                .'WHERE (exists_related_2.name = $p0) '
+                .'} } RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Warner'], $builder->getBindings());
+    }
+
+    public function testDotNotationHasCorrelatesNestedExistence(): void
+    {
+        $sql = ErPerson::query()->has('movies.studio')->toSql();
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+                .'WHERE EXISTS { '
+                .'MATCH (exists_related_1)-[exists_rel_2:MADE_BY]->(exists_related_2:ErStudio) '
+                .'} } RETURN n',
             $sql
         );
     }
@@ -169,4 +228,18 @@ final class ErMovie extends Neo4jModel
     {
         return $this->matchRelationship(ErPerson::class, '<ACTED_IN');
     }
+
+    public function studio(): MatchRelationship
+    {
+        return $this->matchRelationship(ErStudio::class, 'MADE_BY>');
+    }
+}
+
+final class ErStudio extends Neo4jModel
+{
+    protected $table = 'ErStudio';
+
+    protected $guarded = [];
+
+    public $timestamps = false;
 }

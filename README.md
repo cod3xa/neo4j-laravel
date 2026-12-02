@@ -487,9 +487,9 @@ $person->movies()->detach($movie->id);
 $person->movies()->create(['title' => 'The Matrix'], ['roles' => ['Neo']]);
 ```
 
-Existence checks work: `whereHas('movies')`, `has('movies')`, and `whereDoesntHave('movies')` compile to correlated `EXISTS` / `NOT EXISTS`. Callbacks filter **related-node** properties (e.g. `where('title', …)`), not relationship properties.
+Existence checks work: `whereHas('movies')`, `has('movies')`, `whereDoesntHave('movies')`, nested `whereHas`, and `has('movies.studio')` compile to correlated `EXISTS` / `NOT EXISTS`. Callbacks filter **related-node** properties (e.g. `where('title', …)`), not relationship properties.
 
-Still **not supported** on graph relations: count comparisons (`has('movies', '>=', 2)`), `withCount()`, and filtering on relationship properties inside `whereHas` callbacks.
+Still **not supported** on graph relations: count comparisons (`has('movies', '>=', 2)`), `withCount()`, and filtering on relationship properties inside `whereHas` callbacks. Property access on variable-length relationship aliases or `matchPath()` path aliases (e.g. `where('r.since', …)`) is refused — filter related-node properties or use `whereRaw`/`selectRaw` with list/path functions.
 
 ### Transactions
 

@@ -216,10 +216,13 @@ class MatchRelationship extends Relation
 
     /**
      * Convert Laravel's join-style existence query into a correlated Cypher
-     * matchRelationship() pattern (EXISTS { MATCH (n)-[rel]->(related) ... }).
+     * matchRelationship() pattern (EXISTS { MATCH (parent)-[rel]->(related) ... }).
      *
-     * Callbacks on whereHas()/has() constrain the **related node** (exists_related),
-     * not relationship properties.
+     * Top-level whereHas()/has() correlate from the outer from() node (`n`).
+     * Nested whereHas (and has('a.b')) correlate from the parent existence query's
+     * related-node alias so the inner pattern walks the graph correctly.
+     *
+     * Callbacks constrain the **related node**, not relationship properties.
      *
      * @param  \Illuminate\Database\Eloquent\Builder<TRelatedModel>  $query
      * @param  \Illuminate\Database\Eloquent\Builder<TDeclaringModel>  $parentQuery
@@ -244,18 +247,43 @@ class MatchRelationship extends Relation
             );
         }
 
-        $base->correlateFromOuterNode = true;
+        $base->correlateFromVariable = $this->existenceCorrelateFromVariable($parentQuery);
 
         if ($base->graphRelationships === []) {
+            [$relationshipAlias, $relatedAlias] = Neo4jQueryBuilder::allocateExistenceAliases();
             $base->matchRelationship(
                 $this->relationshipType,
                 $this->relatedLabel(),
-                'exists_rel',
-                'exists_related',
+                $relationshipAlias,
+                $relatedAlias,
             );
         }
 
         return $query->select($columns);
+    }
+
+    /**
+     * Left-hand Cypher variable for this existence MATCH.
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TDeclaringModel>  $parentQuery
+     */
+    private function existenceCorrelateFromVariable(Builder $parentQuery): string
+    {
+        $parentBase = $parentQuery->getQuery();
+
+        // Nested whereHas / has('a.b'): parent is already an existence query —
+        // continue from its related node, not the root `n`.
+        if (
+            $parentBase instanceof Neo4jQueryBuilder
+            && $parentBase->correlateFromVariable !== null
+            && $parentBase->graphRelationships !== []
+        ) {
+            $parentRelationship = $parentBase->graphRelationships[array_key_last($parentBase->graphRelationships)];
+
+            return $parentRelationship['relatedAlias'];
+        }
+
+        return 'n';
     }
 
     /**

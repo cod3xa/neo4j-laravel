@@ -708,15 +708,15 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->matchRelationship('KNOWS*abc>', 'Person');
     }
 
-    public function testRejectsCorrelateFromOuterNodeOnTopLevelSelect(): void
+    public function testRejectsCorrelateFromVariableOnTopLevelSelect(): void
     {
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('correlateFromOuterNode is only valid inside EXISTS');
+        $this->expectExceptionMessage('correlateFromVariable is only valid inside EXISTS');
 
         $builder = $this->neo4jBuilder()
             ->from('Person')
             ->matchRelationship('KNOWS>', 'Person', 'knows', 'friend');
-        $builder->correlateFromOuterNode = true;
+        $builder->correlateFromVariable = 'n';
 
         $builder->toSql();
     }
@@ -729,7 +729,7 @@ final class Neo4jQueryGrammarTest extends TestCase
                 /** @var Neo4jQueryBuilder $query */
                 $query->from('Movie')
                     ->matchRelationship('ACTED_IN>', 'Movie', 'exists_rel', 'exists_related');
-                $query->correlateFromOuterNode = true;
+                $query->correlateFromVariable = 'n';
                 $query->where('title', 'The Matrix');
             });
 
@@ -740,6 +740,44 @@ final class Neo4jQueryGrammarTest extends TestCase
             $builder->toSql()
         );
         self::assertSame(['The Matrix'], $builder->getBindings());
+    }
+
+    public function testRejectsPropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->where('r.since', '>', 1)
+            ->toSql();
+    }
+
+    public function testRejectsPropertyAccessOnPathAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('path alias "p"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
+            ->where('p.foo', 'x')
+            ->toSql();
+    }
+
+    public function testAllowsRelatedNodeWhereOnVariableLengthMatch(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->where('friend.name', 'Ada');
+
+        self::assertSame(
+            'MATCH (n:Person)-[r:KNOWS*1..3]->(friend:Person) WHERE (friend.name = $p0) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Ada'], $builder->getBindings());
     }
 
     public function testCompilesMatchRelationshipWithRelationshipAndRelatedWheres(): void

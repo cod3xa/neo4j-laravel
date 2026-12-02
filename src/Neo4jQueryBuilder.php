@@ -37,12 +37,40 @@ final class Neo4jQueryBuilder extends Builder
     public array $graphRelationships = [];
 
     /**
-     * When true, MATCH patterns reuse the outer query's `n` (EXISTS / whereHas correlation).
+     * Cypher variable to reuse as the left-hand node in EXISTS / whereHas MATCH patterns.
      *
-     * Internal flag set by {@see \Neo4j\Neo4jLaravel\Relations\MatchRelationship::getRelationExistenceQuery()}.
-     * Do not set on top-level queries — unlabeled `(n)` MATCH is invalid Cypher outside a subquery.
+     * - `null` — normal top-level query (MATCH labels the from() node as `n`)
+     * - `'n'` — top-level whereHas/has correlation from the outer from() node
+     * - other identifier — nested whereHas correlation from a parent related alias
+     *
+     * Set by {@see \Neo4j\Neo4jLaravel\Relations\MatchRelationship::getRelationExistenceQuery()}.
+     * Do not set on top-level queries — unlabeled correlated MATCH is invalid Cypher outside a subquery.
      */
-    public bool $correlateFromOuterNode = false;
+    public ?string $correlateFromVariable = null;
+
+    /**
+     * Monotonic counter for unique exists_rel_N / exists_related_N aliases (nested whereHas).
+     */
+    private static int $existenceAliasSequence = 0;
+
+    /**
+     * @return array{0: string, 1: string} [relationshipAlias, relatedAlias]
+     */
+    public static function allocateExistenceAliases(): array
+    {
+        self::$existenceAliasSequence++;
+        $i = self::$existenceAliasSequence;
+
+        return ["exists_rel_{$i}", "exists_related_{$i}"];
+    }
+
+    /**
+     * @internal Reset alias sequence between tests.
+     */
+    public static function resetExistenceAliasSequence(): void
+    {
+        self::$existenceAliasSequence = 0;
+    }
 
     /**
      * Restrict vector search to a named Neo4j vector index.
