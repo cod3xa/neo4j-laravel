@@ -17,6 +17,9 @@ use Neo4j\Neo4jLaravel\Neo4jConnection;
  * Wraps the Neo4j client so DI usage (Client / Driver / Session) still
  * records Cypher through {@see Neo4jConnection::executeCaptured()}.
  *
+ * Same-alias calls without an open connection transaction go through
+ * {@see Neo4jConnection::session()} so {@see Neo4jConnection::useDatabase()} applies.
+ *
  * @internal
  */
 final class LaravelNeo4jClient implements ClientInterface
@@ -45,6 +48,14 @@ final class LaravelNeo4jClient implements ClientInterface
                     return $transaction->run($statement, $parameters);
                 }
 
+                if ($this->isConnectionAlias($alias)) {
+                    return $this->connection->session()->run(
+                        $statement,
+                        $parameters,
+                        $this->connection->transactionConfiguration()
+                    );
+                }
+
                 return $this->client->run($statement, $parameters, $alias);
             }
         );
@@ -63,6 +74,13 @@ final class LaravelNeo4jClient implements ClientInterface
                 $transaction = $this->connectionTransaction($alias);
                 if ($transaction !== null) {
                     return $transaction->runStatement($statement);
+                }
+
+                if ($this->isConnectionAlias($alias)) {
+                    return $this->connection->session()->runStatement(
+                        $statement,
+                        $this->connection->transactionConfiguration()
+                    );
                 }
 
                 return $this->client->runStatement($statement, $alias);
@@ -89,8 +107,8 @@ final class LaravelNeo4jClient implements ClientInterface
     {
         $alias ??= $this->connection->driverAlias();
 
-        if ($alias === $this->connection->driverAlias()) {
-            $tx = $this->connection->beginTransaction();
+        if ($this->isConnectionAlias($alias)) {
+            $tx = $this->connection->beginTransaction($config);
 
             if ($statements !== null) {
                 foreach ($statements as $statement) {
@@ -134,13 +152,16 @@ final class LaravelNeo4jClient implements ClientInterface
     {
         $alias ??= $this->connection->driverAlias();
 
-        if ($alias === $this->connection->driverAlias()) {
-            return $this->connection->transaction(
-                fn (): mixed => $tsxHandler(
-                    new CapturingUnmanagedTransaction(
-                        $this->connection->activeTransaction()
-                            ?? throw new \LogicException('Expected an open Neo4j transaction.'),
-                        $this->connection
+        if ($this->isConnectionAlias($alias)) {
+            return $this->connection->withTransactionConfiguration(
+                $config,
+                fn (): mixed => $this->connection->transaction(
+                    fn (): mixed => $tsxHandler(
+                        new CapturingUnmanagedTransaction(
+                            $this->connection->activeTransaction()
+                                ?? throw new \LogicException('Expected an open Neo4j transaction.'),
+                            $this->connection
+                        )
                     )
                 )
             );
@@ -163,6 +184,15 @@ final class LaravelNeo4jClient implements ClientInterface
             return $tsxHandler(new CapturingUnmanagedTransaction($transaction, $this->connection));
         }
 
+        if ($this->isConnectionAlias($alias)) {
+            return $this->connection->session()->readTransaction(
+                fn (TransactionInterface $tx) => $tsxHandler(
+                    new CapturingUnmanagedTransaction($tx, $this->connection)
+                ),
+                $config
+            );
+        }
+
         return $this->client->readTransaction(
             fn (TransactionInterface $tx) => $tsxHandler(
                 new CapturingUnmanagedTransaction($tx, $this->connection)
@@ -174,11 +204,16 @@ final class LaravelNeo4jClient implements ClientInterface
 
     private function connectionTransaction(?string $alias): ?UnmanagedTransactionInterface
     {
-        if ($alias !== null && $alias !== $this->connection->driverAlias()) {
+        if ($alias !== null && ! $this->isConnectionAlias($alias)) {
             return null;
         }
 
         return $this->connection->activeTransaction();
+    }
+
+    private function isConnectionAlias(?string $alias): bool
+    {
+        return $alias === null || $alias === $this->connection->driverAlias();
     }
 
     public function transaction(callable $tsxHandler, ?string $alias = null, ?TransactionConfiguration $config = null)

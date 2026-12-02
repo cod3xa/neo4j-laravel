@@ -34,6 +34,12 @@ final class Neo4jConnection extends Connection
     private ?UnmanagedTransactionInterface $transaction = null;
     private bool $rolledBackByNestedLevel = false;
 
+    /**
+     * Optional config for the next outermost {@see createTransaction()} open.
+     * Set by {@see beginTransaction()} / {@see withTransactionConfiguration()}.
+     */
+    private ?TransactionConfiguration $openTransactionConfig = null;
+
     public function __construct(
         ClientInterface $client,
         string $database = 'neo4j',
@@ -64,15 +70,39 @@ final class Neo4jConnection extends Connection
      * Only the outermost level opens a Neo4j transaction; nested levels share it.
      * Returns a capturing wrapper so Cypher executed via the transaction
      * object still goes through {@see runQueryCallback()} / {@see logQuery()}.
+     *
+     * @param  TransactionConfiguration|null  $config  Neo4j tx settings for the outermost open only
      */
     #[\Override]
-    public function beginTransaction(): TransactionInterface
+    public function beginTransaction(?TransactionConfiguration $config = null): TransactionInterface
     {
-        parent::beginTransaction();
+        return $this->withTransactionConfiguration($config, function (): TransactionInterface {
+            parent::beginTransaction();
 
-        assert($this->transaction !== null);
+            assert($this->transaction !== null);
 
-        return new CapturingUnmanagedTransaction($this->transaction, $this);
+            return new CapturingUnmanagedTransaction($this->transaction, $this);
+        });
+    }
+
+    /**
+     * Run $callback with $config applied to any outermost transaction open inside it.
+     *
+     * @template TReturn
+     *
+     * @param  \Closure(): TReturn  $callback
+     * @return TReturn
+     */
+    public function withTransactionConfiguration(?TransactionConfiguration $config, \Closure $callback): mixed
+    {
+        $previous = $this->openTransactionConfig;
+        $this->openTransactionConfig = $config;
+
+        try {
+            return $callback();
+        } finally {
+            $this->openTransactionConfig = $previous;
+        }
     }
 
     /**
@@ -129,7 +159,10 @@ final class Neo4jConnection extends Connection
     protected function createTransaction()
     {
         if ($this->transactions == 0) {
-            $this->transaction = $this->session()->beginTransaction(null, $this->transactionConfiguration());
+            $this->transaction = $this->session()->beginTransaction(
+                null,
+                $this->openTransactionConfig ?? $this->transactionConfiguration()
+            );
             $this->rolledBackByNestedLevel = false;
         }
     }
@@ -496,6 +529,10 @@ final class Neo4jConnection extends Connection
     {
         $result = $this->write($query, $this->prepareBindings($bindings));
 
+        if ($this->pretending()) {
+            return 0;
+        }
+
         return $result->getSummary()->getCounters()->propertiesSet();
     }
 
@@ -513,6 +550,11 @@ final class Neo4jConnection extends Connection
     public function delete($query, $bindings = []): int
     {
         $result = $this->write($query, $this->prepareBindings($bindings));
+
+        if ($this->pretending()) {
+            return 0;
+        }
+
         $counters = $result->getSummary()->getCounters();
 
         return $counters->nodesDeleted() + $counters->relationshipsDeleted();
@@ -542,6 +584,11 @@ final class Neo4jConnection extends Connection
     public function affectingStatement($query, $bindings = []): int
     {
         $result = $this->write($query, $this->prepareBindings($bindings));
+
+        if ($this->pretending()) {
+            return 0;
+        }
+
         $counters = $result->getSummary()->getCounters();
 
         return $counters->nodesCreated() +
@@ -557,6 +604,11 @@ final class Neo4jConnection extends Connection
     public function affectingRelationshipStatement(string $query, array $bindings = []): int
     {
         $result = $this->write($query, $this->prepareBindings($bindings));
+
+        if ($this->pretending()) {
+            return 0;
+        }
+
         $counters = $result->getSummary()->getCounters();
 
         return $counters->relationshipsCreated() +

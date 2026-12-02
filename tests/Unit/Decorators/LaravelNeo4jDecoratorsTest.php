@@ -75,9 +75,10 @@ class LaravelNeo4jDecoratorsTest extends TestCase
         $cypher = 'MATCH (n:DecoratorClient) RETURN n';
         $params = ['id' => 1];
 
-        $this->innerClient->shouldReceive('run')
+        // Same-alias runs go through connection->session() so useDatabase() applies.
+        $this->innerSession->shouldReceive('run')
             ->once()
-            ->with($cypher, $params, 'neo4j')
+            ->with($cypher, $params, null)
             ->andReturn($result);
 
         $actual = $this->connection->getClient()->run($cypher, $params);
@@ -94,18 +95,69 @@ class LaravelNeo4jDecoratorsTest extends TestCase
         $result = new SummarizedResult($summary);
         $cypher = 'MATCH (n:DecoratorSession) RETURN n';
 
-        $innerSession = Mockery::mock(SessionInterface::class);
-        $innerSession->shouldReceive('run')
+        // Stale wrappee must not be used; live connection session is.
+        $staleSession = Mockery::mock(SessionInterface::class);
+        $staleSession->shouldNotReceive('run');
+
+        $this->innerSession->shouldReceive('run')
             ->once()
             ->with($cypher, [], null)
             ->andReturn($result);
 
-        $session = new LaravelNeo4jSession($innerSession, $this->connection);
+        $session = new LaravelNeo4jSession($staleSession, $this->connection);
         $actual = $session->run($cypher);
 
         $this->assertSame($result, $actual);
         $this->assertCount(1, $this->executed);
         $this->assertSame($cypher, $this->executed[0]->sql);
+    }
+
+    public function test_client_run_after_use_database_uses_live_session(): void
+    {
+        $summary = null;
+        $result = new SummarizedResult($summary);
+        $cypher = 'RETURN 1';
+
+        $otherSession = Mockery::mock(SessionInterface::class);
+        $otherSession->shouldReceive('run')
+            ->once()
+            ->with($cypher, [], null)
+            ->andReturn($result);
+
+        $otherDriver = Mockery::mock(DriverInterface::class);
+        $otherDriver->shouldReceive('createSession')
+            ->once()
+            ->with(Mockery::on(fn (SessionConfiguration $config) => $config->getDatabase() === 'other-db'))
+            ->andReturn($otherSession);
+
+        $this->innerClient->shouldReceive('getDriver')
+            ->with('neo4j')
+            ->andReturn($otherDriver);
+
+        $this->connection->useDatabase('other-db');
+        $actual = $this->connection->getClient()->run($cypher);
+
+        $this->assertSame($result, $actual);
+        $this->assertCount(1, $this->executed);
+    }
+
+    public function test_client_begin_transaction_forwards_config_on_same_alias(): void
+    {
+        $config = \Laudis\Neo4j\Databags\TransactionConfiguration::default()->withTimeout(12.5);
+
+        $innerTx = Mockery::mock(UnmanagedTransactionInterface::class);
+        $innerTx->shouldReceive('isFinished')->andReturn(false);
+        $innerTx->shouldReceive('rollback')->once();
+
+        $this->innerSession->shouldReceive('beginTransaction')
+            ->once()
+            ->with(null, $config)
+            ->andReturn($innerTx);
+
+        $tx = $this->connection->getClient()->beginTransaction(null, 'neo4j', $config);
+
+        $this->assertInstanceOf(\Neo4j\Neo4jLaravel\Debug\CapturingUnmanagedTransaction::class, $tx);
+        $this->connection->rollBack();
     }
 
     public function test_driver_create_session_returns_capturing_session(): void

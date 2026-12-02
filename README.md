@@ -23,6 +23,7 @@ Run Cypher through Laravel's `DB` facade, query builder, and Eloquent-style mode
 - [Migrations](#migrations)
 - [Logging and debugging](#logging-and-debugging)
 - [Troubleshooting](#troubleshooting)
+- [Upgrade notes](#upgrade-notes)
 - [Testing](#testing)
 - [Contributing](#contributing)
 
@@ -727,6 +728,17 @@ $session->run('MATCH (n) RETURN n LIMIT $limit', ['limit' => 10]);
 In SPA / API apps, ensure `storage/debugbar` is writable and inspect the API request dataset — not only the HTML shell.
 
 ---
+
+## Upgrade notes
+
+Breaking changes in the connection / decorator fixes (PR #31):
+
+- **`getPdo()` / `getReadPdo()`** throw a `LogicException` instead of returning a SQLite stub. Do not pass Neo4j connections into PDO-only helpers.
+- **`TransactionInterface` from the container** no longer opens a live Neo4j transaction on resolve. Start work with `DB::transaction()`, `beginTransaction()`, or `ClientInterface::writeTransaction()` / `readTransaction()`.
+- **`delete()`** counts nodes **and** relationships deleted (DETACH DELETE / relationship deletes).
+- **Query log** is not force-enabled; set `NEO4J_QUERY_LOG` / use Laravel’s query log APIs as needed. Size is capped via `NEO4J_QUERY_LOG_MAX_ENTRIES`.
+- **`matchRelationship()->attach()`** uses `MERGE` and accepts model instances as well as keys.
+- Prefer **`DB::connection('neo4j')`** (or a named Neo4j connection) when MySQL/SQLite is `database.default`; models should set `$connection = 'neo4j'` when Neo4j is secondary.
 
 ## Troubleshooting
 

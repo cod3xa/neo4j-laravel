@@ -46,4 +46,13 @@ class UseDatabaseTest extends TestCase
 
         $this->assertSame('neo4j', $connection->driverAlias());
     }
+
+    public function testSessionUsesCurrentDatabaseAfterSwitch(): void
+    {
+        /** @var Neo4jConnection $connection */
+        $connection = DB::connection('neo4j');
+        $connection->useDatabase('analytics');
+
+        $this->assertSame('analytics', $connection->sessionConfiguration()->getDatabase());
+    }
 }

@@ -16,6 +16,10 @@ use Neo4j\Neo4jLaravel\Neo4jConnection;
 /**
  * Wraps a Neo4j session so run()/transactions go through Laravel query capture.
  *
+ * When there is no connection-managed transaction, work is delegated to
+ * {@see Neo4jConnection::session()} so {@see Neo4jConnection::useDatabase()} is
+ * respected (the wrapped session may have been opened against a prior database).
+ *
  * @internal
  */
 final class LaravelNeo4jSession implements SessionInterface
@@ -43,7 +47,7 @@ final class LaravelNeo4jSession implements SessionInterface
                     return $transaction->run($statement, $parameters);
                 }
 
-                return $this->session->run($statement, $parameters, $config);
+                return $this->liveSession()->run($statement, $parameters, $config);
             }
         );
     }
@@ -63,12 +67,14 @@ final class LaravelNeo4jSession implements SessionInterface
                     return $transaction->run($cypher, $parameters);
                 }
 
-                if (method_exists($this->session, 'executeQuery')) {
+                $session = $this->liveSession();
+
+                if (method_exists($session, 'executeQuery')) {
                     /** @var SummarizedResult */
-                    return $this->session->executeQuery($cypher, $parameters);
+                    return $session->executeQuery($cypher, $parameters);
                 }
 
-                return $this->session->run($cypher, $parameters);
+                return $session->run($cypher, $parameters);
             }
         );
     }
@@ -87,7 +93,7 @@ final class LaravelNeo4jSession implements SessionInterface
                     return $transaction->runStatement($statement);
                 }
 
-                return $this->session->runStatement($statement, $config);
+                return $this->liveSession()->runStatement($statement, $config);
             }
         );
     }
@@ -110,7 +116,7 @@ final class LaravelNeo4jSession implements SessionInterface
     public function beginTransaction(?iterable $statements = null, ?TransactionConfiguration $config = null): UnmanagedTransactionInterface
     {
         $tx = new CapturingUnmanagedTransaction(
-            $this->session->beginTransaction(null, $config),
+            $this->liveSession()->beginTransaction(null, $config),
             $this->connection
         );
 
@@ -125,7 +131,7 @@ final class LaravelNeo4jSession implements SessionInterface
 
     public function writeTransaction(callable $tsxHandler, ?TransactionConfiguration $config = null)
     {
-        return $this->session->writeTransaction(
+        return $this->liveSession()->writeTransaction(
             fn (TransactionInterface $tx) => $tsxHandler(
                 new CapturingUnmanagedTransaction($tx, $this->connection)
             ),
@@ -135,7 +141,7 @@ final class LaravelNeo4jSession implements SessionInterface
 
     public function readTransaction(callable $tsxHandler, ?TransactionConfiguration $config = null)
     {
-        return $this->session->readTransaction(
+        return $this->liveSession()->readTransaction(
             fn (TransactionInterface $tx) => $tsxHandler(
                 new CapturingUnmanagedTransaction($tx, $this->connection)
             ),
@@ -158,5 +164,16 @@ final class LaravelNeo4jSession implements SessionInterface
         if (method_exists($this->session, 'close')) {
             $this->session->close();
         }
+    }
+
+    /**
+     * Fresh raw session for the connection's current database (not the stale wrappee).
+     *
+     * {@see Neo4jConnection::session()} uses the undecorated client, so this does
+     * not recurse through {@see LaravelNeo4jSession}.
+     */
+    private function liveSession(): SessionInterface
+    {
+        return $this->connection->session();
     }
 }
