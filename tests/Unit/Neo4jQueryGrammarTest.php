@@ -749,6 +749,26 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->matchRelationship('KNOWS*3..1>', 'Person');
     }
 
+    public function testRejectsZeroHopQuantifier(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Zero-hop relationship quantifiers');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*0>', 'Person');
+    }
+
+    public function testRejectsZeroInHopRange(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Zero-hop relationship quantifiers');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*0..2>', 'Person');
+    }
+
     public function testRejectsMatchPathWhenPathAliasIsReservedN(): void
     {
         $this->expectException(\InvalidArgumentException::class);
@@ -879,6 +899,44 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->from('Person')
             ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
             ->orderBy('p.foo')
+            ->toSql();
+    }
+
+    public function testRejectsAggregatePropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend');
+        $builder->aggregate = ['function' => 'count', 'columns' => ['r.since']];
+
+        $builder->toSql();
+    }
+
+    public function testRejectsGroupByPropertyAccessOnPathAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('path alias "p"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
+            ->groupBy('p.foo')
+            ->toSql();
+    }
+
+    public function testRejectsHavingPropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->groupBy('friend.name')
+            ->having('r.since', '>', 1)
             ->toSql();
     }
 

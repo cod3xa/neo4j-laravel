@@ -1497,6 +1497,16 @@ final class Neo4jQueryGrammar extends Grammar
         $this->scanColumnsForForbiddenAliases($query->columns ?? null, $forbidden);
         $this->scanWheresForForbiddenAliases($query->wheres ?? [], $forbidden);
 
+        if (is_array($query->aggregate) && isset($query->aggregate['columns']) && is_array($query->aggregate['columns'])) {
+            $this->scanColumnsForForbiddenAliases($query->aggregate['columns'], $forbidden);
+        }
+
+        $this->scanColumnsForForbiddenAliases(
+            array_values(array_filter($query->groups ?? [], 'is_string')),
+            $forbidden
+        );
+        $this->scanWheresForForbiddenAliases($query->havings ?? [], $forbidden);
+
         foreach ($query->orders ?? [] as $order) {
             if (isset($order['column'])) {
                 $this->assertColumnNotForbiddenAliasProperty((string) $order['column'], $forbidden);

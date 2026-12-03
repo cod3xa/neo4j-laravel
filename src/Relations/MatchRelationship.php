@@ -250,7 +250,21 @@ class MatchRelationship extends Relation
         $base->correlateFromVariable = $this->existenceCorrelateFromVariable($parentQuery);
 
         if ($base->graphRelationships === []) {
-            [$relationshipAlias, $relatedAlias] = Neo4jQueryBuilder::allocateExistenceAliases();
+            $parentBase = $parentQuery->getQuery();
+
+            // Inherit the parent's sequence so nested EXISTS aliases increment, then
+            // write the bump back so sibling whereHas() on the same parent stay unique.
+            // Fresh root queries still start at 0 → exists_rel_1 every time.
+            if ($parentBase instanceof Neo4jQueryBuilder) {
+                $base->existenceAliasSequence = $parentBase->existenceAliasSequence;
+            }
+
+            [$relationshipAlias, $relatedAlias] = $base->allocateExistenceAliases();
+
+            if ($parentBase instanceof Neo4jQueryBuilder) {
+                $parentBase->existenceAliasSequence = $base->existenceAliasSequence;
+            }
+
             $base->matchRelationship(
                 $this->relationshipType,
                 $this->relatedLabel(),

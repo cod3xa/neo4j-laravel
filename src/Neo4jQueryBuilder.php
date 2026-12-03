@@ -49,27 +49,23 @@ final class Neo4jQueryBuilder extends Builder
     public ?string $correlateFromVariable = null;
 
     /**
-     * Monotonic counter for unique exists_rel_N / exists_related_N aliases (nested whereHas).
+     * Per-builder counter for unique exists_rel_N / exists_related_N aliases.
+     *
+     * Kept on the instance (and synced with the parent query) so nested / sibling
+     * whereHas() aliases stay unique within one compile, while separate root
+     * queries always restart at exists_rel_1 (deterministic Cypher).
      */
-    private static int $existenceAliasSequence = 0;
+    public int $existenceAliasSequence = 0;
 
     /**
      * @return array{0: string, 1: string} [relationshipAlias, relatedAlias]
      */
-    public static function allocateExistenceAliases(): array
+    public function allocateExistenceAliases(): array
     {
-        self::$existenceAliasSequence++;
-        $i = self::$existenceAliasSequence;
+        $this->existenceAliasSequence++;
+        $i = $this->existenceAliasSequence;
 
         return ["exists_rel_{$i}", "exists_related_{$i}"];
-    }
-
-    /**
-     * @internal Reset alias sequence between tests.
-     */
-    public static function resetExistenceAliasSequence(): void
-    {
-        self::$existenceAliasSequence = 0;
     }
 
     /**
@@ -826,6 +822,7 @@ final class Neo4jQueryBuilder extends Builder
 
         if (preg_match('/^(\d+)$/', $quantifier, $matches) === 1) {
             $hops = (int) $matches[1];
+            $this->assertNonZeroHopQuantifier($hops, null, $original);
 
             return [
                 'type' => $type,
@@ -856,12 +853,27 @@ final class Neo4jQueryBuilder extends Builder
             );
         }
 
+        $this->assertNonZeroHopQuantifier($min, $max, $original);
+
         return [
             'type' => $type,
             'minHops' => $min,
             'maxHops' => $max,
             'variableLength' => true,
         ];
+    }
+
+    /**
+     * Zero-length paths (*0, *0..n, *..0) are valid Cypher but match the start node
+     * with no traversal — refuse them here so hop patterns always mean "walk edges".
+     */
+    private function assertNonZeroHopQuantifier(?int $min, ?int $max, string $original): void
+    {
+        if ($min === 0 || $max === 0) {
+            throw new InvalidArgumentException(
+                "Zero-hop relationship quantifiers are not supported in: {$original}"
+            );
+        }
     }
 
     private function assertDistinctGraphAliases(
