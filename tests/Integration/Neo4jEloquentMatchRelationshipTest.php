@@ -15,6 +15,7 @@ final class Neo4jEloquentMatchRelationshipTest extends TestCase
         $connection = $this->app->make('db')->connection('neo4j');
         $connection->statement('MATCH (n:ErPerson) DETACH DELETE n');
         $connection->statement('MATCH (n:ErMovie) DETACH DELETE n');
+        $connection->statement('MATCH (n:ErStudio) DETACH DELETE n');
     }
 
     protected function tearDown(): void
@@ -22,6 +23,7 @@ final class Neo4jEloquentMatchRelationshipTest extends TestCase
         $connection = $this->app->make('db')->connection('neo4j');
         $connection->statement('MATCH (n:ErPerson) DETACH DELETE n');
         $connection->statement('MATCH (n:ErMovie) DETACH DELETE n');
+        $connection->statement('MATCH (n:ErStudio) DETACH DELETE n');
 
         parent::tearDown();
     }
@@ -122,6 +124,41 @@ final class Neo4jEloquentMatchRelationshipTest extends TestCase
             ErMovie::whereHas('actors')->orderBy('title')->pluck('title')->all()
         );
     }
+
+    public function testNestedWhereHasAndDotNotationHasAgainstLiveGraph(): void
+    {
+        $keanu = ErPerson::create(['name' => 'Keanu']);
+        $carrie = ErPerson::create(['name' => 'Carrie']);
+        $nobody = ErPerson::create(['name' => 'Nobody']);
+        $matrix = ErMovie::create(['title' => 'The Matrix']);
+        $johnWick = ErMovie::create(['title' => 'John Wick']);
+        $orphan = ErMovie::create(['title' => 'Orphan']);
+        $warner = ErStudio::create(['name' => 'Warner']);
+        $lionsgate = ErStudio::create(['name' => 'Lionsgate']);
+
+        $matrix->studio()->attach($warner->id);
+        $johnWick->studio()->attach($lionsgate->id);
+        $keanu->movies()->attach($matrix->id, ['roles' => ['Neo']]);
+        $carrie->movies()->attach($johnWick->id, ['roles' => ['Trinity']]);
+        $nobody->movies()->attach($orphan->id, ['roles' => ['Extra']]);
+
+        self::assertSame(
+            ['Keanu'],
+            ErPerson::whereHas('movies', function ($query): void {
+                $query->whereHas('studio', function ($inner): void {
+                    $inner->where('name', 'Warner');
+                });
+            })->pluck('name')->all()
+        );
+        self::assertSame(
+            ['Carrie', 'Keanu'],
+            ErPerson::has('movies.studio')->orderBy('name')->pluck('name')->all()
+        );
+        self::assertSame(
+            ['Nobody'],
+            ErPerson::whereDoesntHave('movies.studio')->pluck('name')->all()
+        );
+    }
 }
 
 final class ErPerson extends Neo4jModel
@@ -146,4 +183,16 @@ final class ErMovie extends Neo4jModel
     {
         return $this->matchRelationship(ErPerson::class, '<ACTED_IN');
     }
+
+    public function studio(): MatchRelationship
+    {
+        return $this->matchRelationship(ErStudio::class, 'MADE_BY>');
+    }
+}
+
+final class ErStudio extends Neo4jModel
+{
+    protected $table = 'ErStudio';
+
+    protected $guarded = [];
 }

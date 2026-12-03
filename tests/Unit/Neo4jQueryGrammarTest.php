@@ -708,6 +708,98 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->matchRelationship('KNOWS*abc>', 'Person');
     }
 
+    public function testCompilesOpenEndedHopRanges(): void
+    {
+        $minOnly = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..>', 'Person', 'knows', 'friend');
+
+        self::assertSame(
+            'MATCH (n:Person)-[knows:KNOWS*1..]->(friend:Person) RETURN n',
+            $minOnly->toSql()
+        );
+
+        $maxOnly = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*..3>', 'Person', 'knows', 'friend');
+
+        self::assertSame(
+            'MATCH (n:Person)-[knows:KNOWS*..3]->(friend:Person) RETURN n',
+            $maxOnly->toSql()
+        );
+    }
+
+    public function testRejectsEmptyHopRange(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('hop quantifier');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*..>', 'Person');
+    }
+
+    public function testRejectsInvertedHopRange(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('hop range');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*3..1>', 'Person');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasIsReservedN(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias must be a non-empty Cypher identifier other than "n"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('n', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasIsEmpty(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias must be a non-empty Cypher identifier other than "n"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('  ', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasCollidesWithRelationshipAlias(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias "knows" collides with a relationship alias');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('knows', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasCollidesWithRelatedAlias(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias "friend" collides with a relationship alias');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('friend', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasCollidesWithEarlierPattern(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS>', 'Person', 'knows', 'friend')
+            ->matchPath('friend', 'LIKES*1..2>', 'Person', 'likes', 'other');
+    }
+
     public function testRejectsCorrelateFromVariableOnTopLevelSelect(): void
     {
         $this->expectException(\RuntimeException::class);
@@ -763,6 +855,30 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->from('Person')
             ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
             ->where('p.foo', 'x')
+            ->toSql();
+    }
+
+    public function testRejectsSelectPropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->select(['r.since'])
+            ->toSql();
+    }
+
+    public function testRejectsOrderByPropertyAccessOnPathAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('path alias "p"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
+            ->orderBy('p.foo')
             ->toSql();
     }
 
@@ -1027,6 +1143,16 @@ final class Neo4jQueryGrammarTest extends TestCase
         $this->neo4jBuilder()
             ->from('Person')
             ->insertRelationship('ACTED_IN', 'Movie', ['id' => 1], ['id' => 2]);
+    }
+
+    public function testRejectsInsertRelationshipWithHopQuantifier(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('does not support variable-length / path hop quantifiers');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->insertRelationship('ACTED_IN*1..2>', 'Movie', ['id' => 1], ['id' => 2]);
     }
 
     public function testRejectsMatchRelationshipCombinedWithUpdate(): void
