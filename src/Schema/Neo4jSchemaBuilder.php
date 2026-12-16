@@ -7,9 +7,12 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Database\Schema\Builder;
 use InvalidArgumentException;
 use Laudis\Neo4j\Contracts\CypherSequence;
+use Laudis\Neo4j\Exception\Neo4jException;
 use Neo4j\Neo4jLaravel\Neo4jConnection;
+use Neo4j\Neo4jLaravel\Neo4jProcessor;
 use Neo4j\Neo4jLaravel\Neo4jSchemaGrammar;
 use RuntimeException;
+use Throwable;
 
 /**
  * Schema builder for Neo4j connections.
@@ -30,10 +33,19 @@ use RuntimeException;
  * nodes for that label (SQL DROP TABLE semantics). {@see dropAllTables()} wipes
  * **every** user constraint/index and **all** nodes in the connected database —
  * never call it on a shared Neo4j instance outside tests / migrate:fresh.
+ * Prefer {@see dropSchema()} / {@see dropSchemaIfExists()} to remove indexes and
+ * constraints for a label without deleting nodes.
  *
  * Blueprint `drop()` / `dropIfExists()` inside {@see table()} take the same full
  * cleanup path as {@see drop()}. `dropColumn` drops constraints/indexes that
  * reference the property before REMOVEing it from nodes.
+ *
+ * Phase 4 DX: {@see getTables()} / {@see getColumns()} / {@see getIndexes()} /
+ * {@see getConstraints()} / {@see getRelationshipTypes()} and
+ * {@see getSchemaStatus()} make graph schema inspectable like SQL Schema APIs
+ * (plus Artisan `neo4j:schema`). Connection {@see Neo4jConnection::getTablePrefix()}
+ * is applied to SQL-style table names and to graph-native {@see node()} /
+ * {@see relationship()} owners so tooling stays consistent.
  *
  * @property Neo4jConnection $connection
  * @property Neo4jSchemaGrammar $grammar
@@ -108,6 +120,9 @@ class Neo4jSchemaBuilder extends Builder
     /**
      * Determine if the given label exists (nodes or schema objects).
      *
+     * Comparison is case-sensitive: Neo4j labels are case-sensitive, so
+     * {@see hasTable('user')} is false when only `:User` exists.
+     *
      * @param  string  $table
      */
     #[\Override]
@@ -159,20 +174,22 @@ class Neo4jSchemaBuilder extends Builder
 
         ksort($names);
 
-        return array_map(
-            static fn (string $name): array => [
-                'name' => $name,
-                'schema' => null,
-                'size' => null,
-                'comment' => null,
-                'collation' => null,
-                'engine' => null,
-            ],
+        $rows = array_map(
+            static fn (string $name): array => ['name' => $name],
             array_keys($names)
         );
+
+        return $this->connection->getPostProcessor()->processTables($rows);
     }
 
     /**
+     * Properties observed on nodes for the label (not blueprint/typed columns).
+     *
+     * Empty until at least one node with that label exists — Neo4j has no
+     * materialized column catalog; this uses `db.schema.nodeTypeProperties()`.
+     * Use {@see getIndexes()} / {@see getConstraints()} to inspect schema
+     * objects created by migrations before any data is written.
+     *
      * @param  string  $table
      * @return list<array<string, mixed>>
      */
@@ -203,19 +220,132 @@ class Neo4jSchemaBuilder extends Builder
     }
 
     /**
+     * Relationship types present as edges, plus types referenced by relationship indexes.
+     *
+     * @return list<array{name: string}>
+     */
+    public function getRelationshipTypes(): array
+    {
+        $grammar = $this->grammar();
+        $names = [];
+
+        foreach ($this->connection->selectFromWriteConnection($grammar->compileRelationshipTypes()) as $row) {
+            $name = is_object($row) ? ($row->name ?? null) : ($row['name'] ?? null);
+
+            if (is_string($name) && $name !== '') {
+                $names[$name] = true;
+            }
+        }
+
+        foreach ($this->connection->selectFromWriteConnection($grammar->compileRelationshipIndexTypes()) as $row) {
+            $types = is_object($row) ? ($row->labelsOrTypes ?? null) : ($row['labelsOrTypes'] ?? null);
+
+            foreach ($this->normalizeLabelList($types) as $name) {
+                $names[$name] = true;
+            }
+        }
+
+        ksort($names);
+
+        return array_map(
+            static fn (string $name): array => ['name' => $name],
+            array_keys($names)
+        );
+    }
+
+    /**
+     * List Neo4j constraints, optionally scoped to a label or relationship type.
+     *
+     * @param  string|null  $owner  Node label or relationship type (connection table prefix applied)
+     * @return list<array{name: string, type: string, entity_type: string, columns: list<string>, labels_or_types: list<string>}>
+     */
+    public function getConstraints(?string $owner = null): array
+    {
+        $grammar = $this->grammar();
+        $scoped = $owner === null || $owner === ''
+            ? null
+            : $this->connection->getTablePrefix().$owner;
+
+        $processor = $this->connection->getPostProcessor();
+
+        if (! $processor instanceof Neo4jProcessor) {
+            throw new RuntimeException('Neo4jSchemaBuilder::getConstraints() requires Neo4jProcessor.');
+        }
+
+        return $processor->processConstraints(
+            $this->connection->selectFromWriteConnection($grammar->compileConstraints($scoped))
+        );
+    }
+
+    /**
+     * Neo4j has no foreign keys; return an empty list for Laravel compatibility.
+     *
+     * @param  string  $table
+     * @return list<array<string, mixed>>
+     */
+    #[\Override]
+    public function getForeignKeys($table)
+    {
+        return [];
+    }
+
+    /**
+     * Structured schema snapshot for tinker, Artisan `neo4j:schema`, and IDE-friendly tooling.
+     *
+     * Gives the same “what exists in this database?” overview developers expect from
+     * SQL Schema introspection, mapped to Neo4j: labels, relationship types,
+     * constraints, and (when a label is given) observed properties + indexes.
+     *
+     * @param  string|null  $table  Optional label (prefix applied); scopes constraints/columns/indexes
+     * @return array{
+     *     labels: list<string>,
+     *     relationship_types: list<string>,
+     *     constraints: list<array<string, mixed>>,
+     *     label: string|null,
+     *     columns: list<array<string, mixed>>,
+     *     indexes: list<array<string, mixed>>
+     * }
+     */
+    public function getSchemaStatus(?string $table = null): array
+    {
+        $labels = array_column($this->getTables(), 'name');
+        $relationshipTypes = array_column($this->getRelationshipTypes(), 'name');
+        $constraints = $this->getConstraints(
+            $table === null || $table === '' ? null : $table
+        );
+
+        $status = [
+            'labels' => $labels,
+            'relationship_types' => $relationshipTypes,
+            'constraints' => $constraints,
+            'label' => null,
+            'columns' => [],
+            'indexes' => [],
+        ];
+
+        if ($table !== null && $table !== '') {
+            $status['label'] = $this->connection->getTablePrefix().$table;
+            $status['columns'] = $this->getColumns($table);
+            $status['indexes'] = $this->getIndexes($table);
+        }
+
+        return $status;
+    }
+
+    /**
      * Drop a label: remove its constraints/indexes, then DETACH DELETE its nodes.
      *
      * Matches SQL DROP TABLE: schema objects **and** data for that label are
-     * removed. This is not a schema-only drop — Neo4j users who only want to
-     * remove indexes/constraints should drop those by name instead. A dedicated
-     * schema-only helper may be added in a later phase.
+     * removed. For schema-only cleanup use {@see dropSchema()} /
+     * {@see dropSchemaIfExists()}, or named {@see dropIndex()} /
+     * {@see dropConstraint()}.
      *
      * @param  string  $table
      */
     #[\Override]
     public function drop($table): void
     {
-        $this->dropLabel($table, ifExists: false);
+        $this->dropLabel($table, ifExists: false, deleteNodes: true);
     }
 
     /**
@@ -229,7 +359,27 @@ class Neo4jSchemaBuilder extends Builder
     #[\Override]
     public function dropIfExists($table): void
     {
-        $this->dropLabel($table, ifExists: true);
+        $this->dropLabel($table, ifExists: true, deleteNodes: true);
+    }
+
+    /**
+     * Drop constraints and indexes for a label without deleting nodes.
+     *
+     * Unlike {@see drop()}, this never runs `DETACH DELETE`.
+     */
+    public function dropSchema(string $table): void
+    {
+        $this->dropLabel($table, ifExists: false, deleteNodes: false);
+    }
+
+    /**
+     * Drop constraints and indexes for a label if it exists, without deleting nodes.
+     *
+     * No-op when {@see hasTable()} is false.
+     */
+    public function dropSchemaIfExists(string $table): void
+    {
+        $this->dropLabel($table, ifExists: true, deleteNodes: false);
     }
 
     /**
@@ -267,34 +417,91 @@ class Neo4jSchemaBuilder extends Builder
     /**
      * Create a Neo4j database (multi-database / `CREATE DATABASE`).
      *
-     * Neo4j **Enterprise Edition only**. On Community the server rejects the
-     * Cypher with an edition/capability error — there is no Community fallback.
+     * Neo4j **Enterprise Edition only**. On Community, throws a clear
+     * {@see RuntimeException} instead of a raw server administration error.
      *
      * @param  string  $name
+     *
+     * @throws RuntimeException when the server does not support multi-database
      */
     #[\Override]
     public function createDatabase($name): bool
     {
-        return $this->connection->statement(
-            $this->grammar()->compileCreateDatabase($name, $this->connection)
-        );
+        $this->assertMultiDatabaseSupported('createDatabase');
+
+        try {
+            return $this->connection->statement(
+                $this->grammar()->compileCreateDatabase($name, $this->connection)
+            );
+        } catch (Throwable $e) {
+            throw $this->rewriteMultiDatabaseException($e, 'createDatabase');
+        }
+    }
+
+    /**
+     * Neo4j server edition (`community` or `enterprise`), lowercased.
+     *
+     * Returns null when the edition cannot be determined (for example the user
+     * lacks permission to call `dbms.components()`); callers should then fall
+     * back to the server's own error.
+     */
+    public function getEdition(): ?string
+    {
+        try {
+            $rows = $this->connection->selectFromWriteConnection($this->grammar()->compileEdition());
+        } catch (Throwable) {
+            return null;
+        }
+
+        foreach ($rows as $row) {
+            $edition = is_object($row) ? ($row->edition ?? null) : ($row['edition'] ?? null);
+
+            if (is_string($edition) && $edition !== '') {
+                return strtolower($edition);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether `CREATE DATABASE` / `DROP DATABASE` can work on this server.
+     *
+     * False only when the edition is positively detected as Community. An
+     * unknown edition is treated as supported so the server can decide.
+     */
+    public function supportsMultiDatabase(): bool
+    {
+        return $this->getEdition() !== 'community';
     }
 
     /**
      * Drop a Neo4j database if it exists (`DROP DATABASE`).
      *
-     * Neo4j **Enterprise Edition only**. On Community the server rejects the
-     * Cypher with an edition/capability error — there is no Community fallback.
+     * Neo4j **Enterprise Edition only**. On Community, throws a clear
+     * {@see RuntimeException} instead of a raw server administration error.
      *
      * @param  string  $name
+     *
+     * @throws RuntimeException when the server does not support multi-database
      */
     #[\Override]
     public function dropDatabaseIfExists($name): bool
     {
-        return $this->connection->statement(
-            $this->grammar()->compileDropDatabaseIfExists($name)
-        );
+        $this->assertMultiDatabaseSupported('dropDatabaseIfExists');
+
+        try {
+            return $this->connection->statement(
+                $this->grammar()->compileDropDatabaseIfExists($name)
+            );
+        } catch (Throwable $e) {
+            throw $this->rewriteMultiDatabaseException($e, 'dropDatabaseIfExists');
+        }
     }
+
+    /**
+     * @param  string  $table  Logical table name (prefix applied once inside)
+     */
 
     /**
      * Run blueprint SQL after handling Neo4j-specific drop semantics.
@@ -311,7 +518,11 @@ class Neo4jSchemaBuilder extends Builder
             $name = (string) ($command->name ?? '');
 
             if ($name === 'drop' || $name === 'dropIfExists') {
-                $this->dropLabel($blueprint->getTable(), ifExists: $name === 'dropIfExists');
+                $this->dropLabel(
+                    $blueprint->getTable(),
+                    ifExists: $name === 'dropIfExists',
+                    deleteNodes: true,
+                );
                 $command->shouldBeSkipped = true;
             }
         }
@@ -321,10 +532,7 @@ class Neo4jSchemaBuilder extends Builder
         parent::build($blueprint);
     }
 
-    /**
-     * @param  string  $table  Logical table name (prefix applied once inside)
-     */
-    private function dropLabel(string $table, bool $ifExists): void
+    private function dropLabel(string $table, bool $ifExists, bool $deleteNodes): void
     {
         if ($ifExists && ! $this->hasTable($table)) {
             return;
@@ -347,7 +555,65 @@ class Neo4jSchemaBuilder extends Builder
             }
         }
 
-        $this->connection->statement($grammar->compileDeleteNodes($label));
+        if ($deleteNodes) {
+            $this->connection->statement($grammar->compileDeleteNodes($label));
+        }
+    }
+
+    /**
+     * Fail fast (before sending DDL) when the server is positively Community.
+     *
+     * @throws RuntimeException
+     */
+    private function assertMultiDatabaseSupported(string $method): void
+    {
+        if ($this->getEdition() === 'community') {
+            throw $this->enterpriseRequiredException($method);
+        }
+    }
+
+    private function enterpriseRequiredException(string $method, ?Throwable $previous = null): RuntimeException
+    {
+        return new RuntimeException(
+            "Schema::{$method}() requires Neo4j Enterprise Edition (multi-database). "
+            .'Community Edition does not support CREATE DATABASE / DROP DATABASE. '
+            .'There is no Community fallback in this driver.',
+            previous: $previous
+        );
+    }
+
+    /**
+     * @throws RuntimeException|Throwable
+     */
+    private function rewriteMultiDatabaseException(Throwable $e, string $method): never
+    {
+        if ($this->isMultiDatabaseUnsupported($e)) {
+            throw $this->enterpriseRequiredException($method, $e);
+        }
+
+        throw $e;
+    }
+
+    private function isMultiDatabaseUnsupported(Throwable $e): bool
+    {
+        for ($current = $e; $current !== null; $current = $current->getPrevious()) {
+            $haystack = strtolower($current->getMessage());
+
+            if ($current instanceof Neo4jException) {
+                $haystack .= ' '.strtolower($current->getTitle().' '.$current->getNeo4jMessage());
+            }
+
+            if (
+                str_contains($haystack, 'unsupportedadministrationcommand')
+                || str_contains($haystack, 'unsupported administration command')
+                || (str_contains($haystack, 'create database') && str_contains($haystack, 'not supported'))
+                || (str_contains($haystack, 'drop database') && str_contains($haystack, 'not supported'))
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -452,7 +718,7 @@ class Neo4jSchemaBuilder extends Builder
     private function buildNode(Neo4jNodeBlueprint $blueprint): void
     {
         $grammar = $this->grammar();
-        $label = $blueprint->getLabel();
+        $label = $this->connection->getTablePrefix().$blueprint->getLabel();
 
         foreach ($blueprint->getCommands() as $command) {
             $properties = $command['properties'];
@@ -478,7 +744,7 @@ class Neo4jSchemaBuilder extends Builder
     private function buildRelationship(Neo4jRelationshipBlueprint $blueprint): void
     {
         $grammar = $this->grammar();
-        $type = $blueprint->getType();
+        $type = $this->connection->getTablePrefix().$blueprint->getType();
 
         foreach ($blueprint->getCommands() as $command) {
             $properties = $command['properties'];

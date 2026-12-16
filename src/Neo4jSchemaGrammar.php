@@ -405,11 +405,42 @@ final class Neo4jSchemaGrammar extends Grammar
     }
 
     /**
+     * Server edition probe (`community` / `enterprise`) used before multi-database DDL.
+     */
+    public function compileEdition(): string
+    {
+        return 'CALL dbms.components() YIELD name, edition WHERE name = \'Neo4j Kernel\' RETURN edition';
+    }
+
+    /**
      * @param  mixed  $schema  Unused; accepted for Laravel 13 Grammar compatibility.
      */
     public function compileTables($schema = null): string
     {
         return 'CALL db.labels() YIELD label RETURN label AS name ORDER BY name';
+    }
+
+    /**
+     * Relationship types present as data edges.
+     */
+    public function compileRelationshipTypes(): string
+    {
+        return 'CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType AS name ORDER BY name';
+    }
+
+    /**
+     * Relationship types referenced by non-LOOKUP indexes (schema without data).
+     */
+    public function compileRelationshipIndexTypes(): string
+    {
+        return <<<'CYPHER'
+SHOW INDEXES
+YIELD labelsOrTypes, type, entityType
+WHERE type <> 'LOOKUP'
+  AND entityType = 'RELATIONSHIP'
+  AND labelsOrTypes IS NOT NULL
+RETURN labelsOrTypes
+CYPHER;
     }
 
     public function compileConstraintLabels(): string
@@ -431,6 +462,37 @@ YIELD labelsOrTypes, type
 WHERE type <> 'LOOKUP' AND labelsOrTypes IS NOT NULL
 RETURN labelsOrTypes
 CYPHER;
+    }
+
+    /**
+     * List constraints, optionally scoped to a node label / relationship type.
+     */
+    public function compileConstraints(?string $owner = null): string
+    {
+        if ($owner === null || $owner === '') {
+            return <<<'CYPHER'
+SHOW CONSTRAINTS
+YIELD name, type, entityType, labelsOrTypes, properties
+WHERE name IS NOT NULL
+RETURN name, type, entityType, labelsOrTypes, properties
+ORDER BY name
+CYPHER;
+        }
+
+        $this->assertIdentifier($owner);
+
+        return sprintf(
+            <<<'CYPHER'
+SHOW CONSTRAINTS
+YIELD name, type, entityType, labelsOrTypes, properties
+WHERE name IS NOT NULL
+  AND labelsOrTypes IS NOT NULL
+  AND '%s' IN labelsOrTypes
+RETURN name, type, entityType, labelsOrTypes, properties
+ORDER BY name
+CYPHER,
+            $owner
+        );
     }
 
     /**

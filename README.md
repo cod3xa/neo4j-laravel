@@ -61,7 +61,6 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 | --- | --- |
 | Raw Cypher | `select()`, `statement()`, `insert()`, `update()`, `delete()` with named parameters |
 | Query builder | `DB::connection('neo4j')->table('Person')->where(...)->get()` compiles to Cypher |
-| Query builder joins | `join()`, `leftJoin()`, `rightJoin()` compile to Cypher `MATCH` / `OPTIONAL MATCH` |
 | Bulk upsert | `table(...)->upsert(...)` as a single `UNWIND` + `MERGE` statement |
 | Vector search | `createVectorIndex()`, `whereVectorSimilarTo()`, optional `useVectorIndex()` |
 
@@ -82,7 +81,7 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 | Graph relations on models | Eloquent `matchRelationship()` with `attach` / `sync` / `detach` / `create` / eager load |
 | Migrations | Laravel's `Migrator` + Artisan commands; graph schema via `Schema::node()` / `relationship()` |
 | Transactions | `DB::transaction()` and `beginTransaction()` / `commit()` / `rollBack()` cover raw Cypher, the query builder, and Eloquent; retries on transient errors |
-| Schema / migrations | `Schema::create()` / `hasTable()` / `drop()` map tables → labels (constraints/indexes); stock `migrate:install` works |
+| Schema / migrations | Dual API: graph-native `node()` / `relationship()` plus SQL-style `create()` / `hasTable()` / `drop()` (tables → labels); Phase 4 introspection via `getColumns` / `getIndexes` / `getConstraints` / `getRelationshipTypes` / `getSchemaStatus` + Artisan `neo4j:schema`; schema-only `dropSchema()` |
 
 ### Developer experience
 
@@ -338,48 +337,6 @@ DB::connection('neo4j')->table('Person')->upsert(
 );
 ```
 
-### Query builder joins
-
-Laravel-style joins on the Neo4j connection compile to multi-node Cypher:
-
-| Laravel | Cypher |
-|---------|--------|
-| `join()` / `crossJoin()` | `MATCH (n:Label), (join:JoinLabel)` + equality `WHERE` |
-| `leftJoin()` | `MATCH (n) OPTIONAL MATCH (join) WHERE <ON>` |
-| `rightJoin()` | `MATCH (join) OPTIONAL MATCH (n) WHERE <ON>` |
-
-Query `where()` clauses after an outer join are applied after `WITH`, matching SQL
-post-join filter semantics (a filter on the optional side can drop unmatched rows).
-
-```php
-DB::connection('neo4j')
-    ->table('Role')
-    ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
-    ->select(['Role.*', 'RoleUser.user_id as pivot_user_id'])
-    ->get();
-```
-
-Current limits:
-
-- Multiple `leftJoin`s (and `leftJoin` mixed with inner `join`) are supported
-- A `rightJoin` cannot be combined with other joins, and a query may use only one of them
-- Full outer joins are not supported
-- `groupBy` / `having` cannot be combined with joins yet
-- Each join needs its own Cypher variable. Aliasing a join as `n` or reusing an alias for a different label throws. This applies to plain `join()` too, because those queries would otherwise compile to the wrong Cypher
-- A self-join follows SQL naming and needs an alias on at least one side. `from('User')->leftJoin('User as manager', 'User.manager_id', '=', 'manager.id')`: `User` is the driving node. `from('User as u')->leftJoin('User', 'u.id', '=', 'User.manager_id')`: `u` is the driving node and `User` is the joined one. `from('User')->join('User', ...)` is ambiguous and throws
-- `whereHas()`, `has()`, `doesntHave()` and `withCount()` work on Eloquent relations, including self-referential ones (a model relating to its own table) and `belongsToMany` pivots. Inside those subqueries only inner joins are supported, and `withCount()` only counts: `withSum()`, `withAvg()`, `withMin()`, `withMax()` and `withExists()` throw, as does combining `withCount()` with `groupBy`, `having` or `whereVectorSimilarTo()`. `orderBy()` on a `withCount()` alias or an `as` alias orders by the returned value
-- Queries with only `join()` / `crossJoin()` keep their original behaviour: repeating an identical join (same alias and label) is emitted once, and the same label may be joined under different aliases (`User as member` and `User as owner`), in which case the bare label (`User.active`) refers to the last one
-- When one join of a label is unaliased (`join('User', ...)`), the bare label always refers to that join, as in SQL, whatever order the other aliased joins of `User` come in
-- Queries that use `leftJoin()` or `rightJoin()` are strict about both: a repeated join variable, or the same label joined under two aliases, throws, because each `OPTIONAL MATCH` needs one unambiguous variable
-- `count(*)` on a `rightJoin` compiles to Cypher `count(*)`, so unmatched `from()` rows are counted
-- An unmatched `rightJoin` does not expand `from().*` into null columns. Select scalar columns such as `Role.name` to project those nulls
-- A whole-node column (`Role.*`, `RoleUser.*` or `Role.* as r`) that comes back null on an unmatched row is left out of that row instead of being returned as null, so rows from one query can have different keys. Scalar columns, raw expressions and anything aliased to a property keep their null, even when the alias is `n` or a join alias
-- A joined column selected without an alias is keyed by its qualified name (`RoleUser.user_id`), not `user_id`. Alias it (`RoleUser.user_id as user_id`) to get a plain key
-
-Neo4j version: the join Cypher (`OPTIONAL MATCH ... WHERE`, `WITH`, `EXISTS { }`) only uses syntax available since Neo4j 5.0. CI runs the test suite on Neo4j 5.22. The outer-join tests were also run and pass on Neo4j 5.1, which is not part of CI.
-
-Performance: `join()` and the optional side of `leftJoin()` / `rightJoin()` match each label separately and then filter on the `ON` condition, which is a filtered cartesian product. On large labels, run `EXPLAIN` on the generated Cypher (`->toSql()`) and index the property used in the `ON` condition so Neo4j can plan a hash join or an index lookup.
-
 ### Relationship patterns
 
 Direction markers on the type: `Type>` / `>Type` (outgoing), `<Type` / `Type<` (incoming), bare `Type` (undirected).
@@ -632,7 +589,7 @@ Laravel's `Migrator` and Artisan commands stay unchanged. The only Neo4j-specifi
 - **History CRUD** goes through the existing query builder on label `:_LaravelMigration` (`migration`, `batch`, `migrated_at`), with a uniqueness constraint on `migration`.
 - **Stock `DatabaseMigrationRepository` is not used for Neo4j** — history uses `Neo4jMigrationRepository`. SQL connections still use Laravel's repository via a connection-aware wrapper.
 - **Eloquent models are not used for history** — the Migrator talks to the repository contract, and `HasNeo4jConnection` would auto-assign UUID ids that Laravel's `log()` does not supply.
-- **Schema API** supports both graph-native (`node()` / `relationship()`) and Phase 1 SQL-style (`create()` / `hasTable()` / `drop()`) via `Neo4jSchemaBuilder`. No custom `Neo4jMigrator` and no replacement Artisan commands.
+- **Schema API** supports both graph-native (`node()` / `relationship()`) and SQL-style (`create()` / `hasTable()` / `drop()`) via `Neo4jSchemaBuilder`, plus introspection and schema-only drops. No custom `Neo4jMigrator` and no replacement Artisan commands.
 
 ### Create a migration (graph-native)
 
@@ -704,22 +661,75 @@ Schema::connection('neo4j')->create('Post', function (Blueprint $table) {
 });
 ```
 
-### Drop semantics (destructive)
+### Which Schema API to use
+
+| Goal | Prefer |
+| --- | --- |
+| Graph indexes/constraints in app migrations | `Schema::connection('neo4j')->node()` / `relationship()` |
+| Laravel migrate-compatible blueprints (`migrate:install`, SQL muscle memory) | `Schema::create()` / `hasTable()` / `drop()` (Phase 1 — tables map to labels) |
+| Inspect what exists (labels, props, indexes, constraints, rel types) | Phase 4 introspection + `php artisan neo4j:schema` |
+| Remove indexes/constraints but keep nodes | `dropSchema()` / `dropSchemaIfExists()` (not `drop()`) |
+
+If the Neo4j connection config sets a `prefix`, it is applied to **both** SQL-style table names and graph-native `node()` / `relationship()` owners (e.g. prefix `app_` → label `app_User`, type `app_ACTED_IN`) so `hasTable()` and introspection stay aligned with what DDL created.
+
+### Introspection (Phase 4)
+
+Phase 4 exists so developers can **see and reason about graph schema the same way they do relational schema** — without dropping to raw `SHOW INDEXES` / `CALL db.labels()` Cypher. Laravel tooling and tinker workflows get label/property/index/constraint/relationship-type visibility, clearer Enterprise multi-database errors, and schema-only drops.
+
+```php
+$schema = Schema::connection('neo4j');
+
+$schema->getTables();              // labels (nodes + index/constraint targets); case-sensitive
+$schema->getColumns('User');       // properties observed on :User nodes (empty until nodes exist)
+$schema->getIndexes('User');       // indexes / uniqueness for that label
+$schema->getConstraints('User');   // Neo4j constraints (optional label/type filter)
+$schema->getRelationshipTypes();  // relationship types (data + relationship indexes)
+$schema->getForeignKeys('User');   // always [] — Neo4j has no FKs
+$schema->getSchemaStatus();        // labels + rel types + constraints overview
+$schema->getSchemaStatus('User');  // same, plus columns + indexes for that label
+```
+
+```bash
+php artisan neo4j:schema                       # labels, relationship types, constraints
+php artisan neo4j:schema User --database=neo4j # plus observed columns + indexes for :User
+php artisan neo4j:schema --json                # machine-readable schema dump (tooling / CI)
+```
+
+> [!NOTE]
+> `getColumns('User')` lists properties **seen on existing `:User` nodes** (`db.schema.nodeTypeProperties`). After `Schema::create()` with only indexes/constraints and no data, columns are empty — use `getIndexes()` / `getConstraints()` / `neo4j:schema User` for DDL visibility before inserts.
+
+### Drop semantics
 
 | API | What it removes |
 | --- | --- |
 | `dropIndex()` / `dropConstraint()` | Named schema object only — **does not** delete nodes |
+| `dropSchema('User')` / `dropSchemaIfExists('User')` | Constraints and indexes for that label — **does not** delete nodes |
 | `drop('User')` / `dropIfExists('User')` | Constraints and indexes for that label, then **`DETACH DELETE` all `:User` nodes** (SQL `DROP TABLE` semantics — data goes too) |
 | `Schema::table('User', fn ($t) => $t->drop())` / `->dropIfExists()` | Same as `drop()` / `dropIfExists()` above — Blueprint drop commands take the full cleanup path, not a node-only delete |
 | `Schema::table('User', fn ($t) => $t->dropColumn('email'))` | Constraints and indexes that reference `email` on that label, then `REMOVE n.email` from existing nodes (nodes themselves are kept) |
 | `dropAllTables()` | **All** user constraints/indexes, then **`MATCH (n) DETACH DELETE n`** — wipes the connected database |
 
+```php
+// Schema-only: keep :User nodes, remove constraints/indexes for the label
+Schema::connection('neo4j')->dropSchema('User');
+
+// Destructive: also DETACH DELETE every :User node
+Schema::connection('neo4j')->drop('User');
+```
+
 > [!WARNING]
-> Prefer graph-native `dropIndex()` / `dropConstraint()`, or label-scoped `drop()` / `dropIfExists()` when you intentionally want SQL DROP TABLE behavior. Use `dropAllTables()` only for tests or an intentional migrate:fresh-style wipe. Never call it on a shared or production Neo4j instance.
+> Prefer `dropSchema()` / `dropIndex()` / `dropConstraint()` when you only want DDL cleanup. Use label-scoped `drop()` / `dropIfExists()` when you intentionally want SQL DROP TABLE behavior. Use `dropAllTables()` only for tests or an intentional migrate:fresh-style wipe. Never call it on a shared or production Neo4j instance.
 
 ### Create / drop database
 
-`Schema::connection('neo4j')->createDatabase('analytics')` and `dropDatabaseIfExists('analytics')` compile to Neo4j multi-database Cypher. That feature is **Enterprise Edition only**; Community servers reject it with an edition/capability error. There is no Community fallback in this driver.
+`Schema::connection('neo4j')->createDatabase('analytics')` and `dropDatabaseIfExists('analytics')` compile to Neo4j multi-database Cypher. That feature is **Enterprise Edition only**. The driver detects the server edition first (`CALL dbms.components()`) and, on Community, throws a clear `RuntimeException` explaining the Enterprise requirement **before sending any DDL**. If the edition cannot be detected (for example the user may not call `dbms.components()`), the statement is still attempted and a raw `UnsupportedAdministrationCommand` is rewritten into the same message. There is no Community fallback.
+
+```php
+$schema = Schema::connection('neo4j');
+
+$schema->getEdition();            // 'community' | 'enterprise' | null (undetectable)
+$schema->supportsMultiDatabase(); // false only when Community is positively detected
+```
 
 ### Run, status, and rollback
 
@@ -739,9 +749,13 @@ php artisan migrate:reset --database=neo4j
 | Topic | Detail |
 | --- | --- |
 | Typed blueprint columns | Not materialized as node properties — only constraints/indexes are created |
+| `getColumns()` | Reflects properties on existing nodes only — empty right after DDL with no data |
+| `hasTable()` | Case-sensitive (Neo4j labels are); `User` ≠ `user` |
+| Connection `prefix` | Applied to SQL-style tables **and** `node()` / `relationship()` owners |
 | Schema transactions | Neo4j DDL is not wrapped in Bolt transactions by the Migrator (`supportsSchemaTransactions` is false) |
-| Graph-native rollback | Dropping indexes/constraints via `dropIndex()` / `dropConstraint()` does **not** delete nodes or relationships |
-| SQL-style `drop()` | **Does** `DETACH DELETE` nodes for that label (unlike graph-native drops) |
+| Graph-native / schema-only rollback | `dropIndex()` / `dropConstraint()` / `dropSchema()` remove DDL only — **do not** delete nodes or relationships |
+| SQL-style `drop()` | **Does** `DETACH DELETE` nodes for that label (unlike `dropSchema()`) |
+| Multi-database | `createDatabase` / `dropDatabaseIfExists` need Enterprise; Community gets a rewritten driver error |
 | Labels as data | Defining a node label never creates nodes by itself |
 | History label | Fixed internal label `:_LaravelMigration` (isolated per Neo4j connection/database) |
 | Supported Neo4j | Index/constraint Cypher targets Neo4j 5.x (CI uses 5.22) |
@@ -839,6 +853,7 @@ In SPA / API apps, ensure `storage/debugbar` is writable and inspect the API req
 | `NEO4J_QUERY_CHANNEL` seems ignored | Channel name must exist under `logging.channels`; otherwise the package falls back to the default logger |
 | Unsupported PHP / Laravel | PHP 8.2+ and Illuminate 12–13 are required by Composer |
 | `Neo4j Schema::create() requires at least one primary, unique, index, or fulltext` | Add a primary/unique/index/fulltext so `hasTable()` can see the label; typed columns alone are not materialized. Or use graph-native `node()` / `relationship()` |
+| `Schema::createDatabase() requires Neo4j Enterprise Edition` | Multi-database needs Enterprise; Community has no fallback. Use a single database or upgrade |
 | Migration history / constraint errors | Ensure the Neo4j user can create constraints; run `migrate` with `--database=neo4j`; history lives under `:_LaravelMigration` |
 
 Open an issue: [github.com/neo4j-php/neo4j-laravel/issues](https://github.com/neo4j-php/neo4j-laravel/issues).

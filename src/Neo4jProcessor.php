@@ -100,8 +100,48 @@ final class Neo4jProcessor extends Processor
                 'columns' => array_values(array_map('strval', $properties)),
                 'type' => $type,
                 'unique' => $unique,
-                // Neo4j has no primary-key type; our grammar names PK constraints *_primary.
+                // Neo4j has no distinct PRIMARY KEY index kind. Phase 1 maps Laravel
+                // ->primary() to a uniqueness constraint named *_primary; treat only
+                // that naming convention as primary (custom uniques ending in
+                // "_primary" would also match — prefer grammar default names).
                 'primary' => $unique && str_ends_with(strtolower($name), '_primary'),
+            ];
+        }, $results);
+    }
+
+    /**
+     * @param  array  $results
+     * @return list<array{name: string, type: string, entity_type: string, columns: list<string>, labels_or_types: list<string>}>
+     */
+    public function processConstraints($results): array
+    {
+        return array_map(function ($result) {
+            $result = (object) $result;
+            $properties = $result->properties ?? [];
+            $owners = $result->labelsOrTypes ?? [];
+
+            if ($properties instanceof CypherSequence) {
+                $properties = $properties->toArray();
+            }
+
+            if ($owners instanceof CypherSequence) {
+                $owners = $owners->toArray();
+            }
+
+            if (! is_array($properties)) {
+                $properties = $properties === null ? [] : [$properties];
+            }
+
+            if (! is_array($owners)) {
+                $owners = $owners === null ? [] : [$owners];
+            }
+
+            return [
+                'name' => (string) $result->name,
+                'type' => strtolower((string) ($result->type ?? '')),
+                'entity_type' => strtolower((string) ($result->entityType ?? '')),
+                'columns' => array_values(array_map('strval', $properties)),
+                'labels_or_types' => array_values(array_map('strval', $owners)),
             ];
         }, $results);
     }
